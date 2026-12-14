@@ -1,0 +1,35 @@
+{
+  "_note": "EXAMPLE DATA ONLY. Not Teddy's real calendar. day_offset 0 = today, 1 = tomorrow, relative to the build day (Central). Used only when CAL_ICS_URL is not set.",
+  "events": [
+    {
+      "day_offset": 0,
+      "time": "10:00",
+      "title": "Morning walk"
+    },
+    {
+      "day_offset": 0,
+      "time": "13:30",
+      "title": "Lunch break"
+    },
+    {
+      "day_offset": 0,
+      "time": "18:30",
+      "title": "Dinner out"
+    },
+    {
+      "day_offset": 1,
+      "time": "09:00",
+      "title": "Video editing"
+    },
+    {
+      "day_offset": 2,
+      "all_day": true,
+      "title": "All-day errand"
+    },
+    {
+      "day_offset": 4,
+      "time": "15:00",
+      "title": "Appointment"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+data.json
+data.json.tmp
+_site/
+__pycache__/
+checks/acorn/node_modules/
+checks/acorn/package*.json
+checks/

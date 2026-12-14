@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Teddy's Wall Dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Dashboard">
+<meta name="format-detection" content="telephone=no">
+<meta name="robots" content="noindex, nofollow">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="dash" class="dash">
+
+  <div id="portrait-hint" class="portrait-hint">Turn the iPad sideways (landscape) for the dashboard.</div>
+
+  <div class="top">
+    <div class="clock-block">
+      <div id="clock" class="clock">--:--</div>
+      <div id="date" class="date">&nbsp;</div>
+    </div>
+    <div class="weather-block">
+      <div class="wx-main">
+        <div id="wx-temp" class="wx-temp">--&deg;</div>
+        <div class="wx-text">
+          <div id="wx-cond" class="wx-cond">Loading weather&hellip;</div>
+          <div id="wx-hilo" class="wx-hilo">&nbsp;</div>
+          <div class="wx-place">Dallas 75206</div>
+        </div>
+      </div>
+      <div id="wx-hours" class="wx-hours"></div>
+    </div>
+  </div>
+
+  <div class="bottom">
+    <div class="panel cal-panel">
+      <div class="panel-title">Today <span id="cal-example" class="example-tag" style="display:none;">EXAMPLE DATA</span></div>
+      <div id="cal-list" class="cal-list"></div>
+    </div>
+    <div class="panel sites-panel">
+      <div class="panel-title">Websites</div>
+      <div id="sites-list" class="sites-list"></div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span id="data-age" class="data-age">Loading data&hellip;</span>
+    <span id="stale" class="stale" style="display:none;"></span>
+  </div>
+
+</div>
+<script src="app.js"></script>
+</body>
+</html>

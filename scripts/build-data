@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Build data.json for the iPad wall dashboard (runs server-side, e.g. in GitHub Actions).
+
+- Weather: api.weather.gov (no key; requires a User-Agent), Dallas 75206.
+- Sites: HTTP GET each site, record status and response time.
+- Calendar: if env CAL_ICS_URL is set, fetch and parse that iCal feed for TODAY only
+  (America/Chicago). If it is not set, the calendar is left empty with source "none"
+  and the page says "Calendar not connected yet". --sample-calendar uses
+  sample/calendar-sample.json for local layout checks only.
+  The URL is only used here on the server and is never written into data.json.
+
+Standard library only (Python 3.8+). Usage:
+  python3 scripts/build-data [--out data.json] [--sample-calendar]
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from zoneinfo import ZoneInfo
+
+CENTRAL = ZoneInfo("America/Chicago")
+USER_AGENT = "totin-ipad-dashboard/0.1 (personal wall display; github.com/thesniki5-web)"
+ZIP = "75206"
+# ZIP 75206 centroid from api.zippopotam.us/us/75206 (checked 2026-12-11): 32.831, -96.7692
+LAT, LON = 32.831, -96.7692
+
+SITES = [
+    {"name": "Totin My Pack", "url": "https://totinmypack.com/"},
+    {"name": "Voice of Stentor", "url": "https://voiceofstentor.com/"},
+]
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+SAMPLE_CAL = os.path.join(ROOT, "sample", "calendar-sample.json")
+
+
+def utc_now():
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+
+
+def iso(t):
+    return t.astimezone(dt.timezone.utc).isoformat()
+
+
+def http_get(url, headers=None, timeout=20):
+    h = {"User-Agent": USER_AGENT}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, headers=h)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read()
+
+
+def get_json(url):
+    _, body = http_get(url, {"Accept": "application/geo+json"})
+    return json.loads(body.decode("utf-8"))
+
+
+def c_to_f(c):
+    return None if c is None else round(c * 9.0 / 5.0 + 32.0)
+
+
+# ---------------- weather ----------------
+def weather():
+    out = {"ok": False, "location": "Dallas " + ZIP, "lat": LAT, "lon": LON}
+    try:
+        point_url = "https://api.weather.gov/points/%s,%s" % (LAT, LON)
+        pt = get_json(point_url)["properties"]
+        forecast_url = pt["forecast"]
+        hourly_url = pt["forecastHourly"]
+        stations_url = pt["observationStations"]
+        out["source"] = {"points": point_url, "forecast": forecast_url,
+                         "hourly": hourly_url, "stations": stations_url}
+
+        now = utc_now()
+        today = now.astimezone(CENTRAL).date()
+
+        # Current conditions: latest station observation, fall back to the current hourly forecast.
+        temp_f, cond, obs_time = None, None, None
+        try:
+            stations = get_json(stations_url)["features"]
+            for st in stations[:3]:
+                sid = st["properties"]["stationIdentifier"]
+                try:
+                    obs = get_json("https://api.weather.gov/stations/%s/observations/latest" % sid)["properties"]
+                except Exception:
+                    continue
+                t = (obs.get("temperature") or {}).get("value")
+                if t is None:
+                    continue
+                ts = dt.datetime.fromisoformat(obs["timestamp"].replace("Z", "+00:00"))
+                if now - ts > dt.timedelta(hours=3):
+                    continue
+                temp_f = c_to_f(t)
+                cond = obs.get("textDescription") or None
+                obs_time = iso(ts)
+                out["source"]["observation"] = "https://api.weather.gov/stations/%s/observations/latest" % sid
+                out["station"] = sid
+                break
+        except Exception as e:
+            out["observation_error"] = str(e)[:200]
+
+        hourly = get_json(hourly_url)["properties"]["periods"]
+        upcoming = []
+        for p in hourly:
+            start = dt.datetime.fromisoformat(p["startTime"])
+            if start + dt.timedelta(hours=1) <= now:
+                continue
+            upcoming.append(p)
+        if upcoming:
+            first = upcoming[0]
+            if temp_f is None:
+                temp_f = first["temperature"] if first.get("temperatureUnit") == "F" else c_to_f(first["temperature"])
+                out["temp_from"] = "hourly forecast"
+            if not cond:
+                cond = first.get("shortForecast")
+        out["hourly"] = []
+        for p in upcoming[:6]:
+            t = p["temperature"] if p.get("temperatureUnit") == "F" else c_to_f(p["temperature"])
+            pop = (p.get("probabilityOfPrecipitation") or {}).get("value")
+            out["hourly"].append({
+                "time": dt.datetime.fromisoformat(p["startTime"]).astimezone(dt.timezone.utc).isoformat(),
+                "temp_f": t,
+                "conditions": p.get("shortForecast"),
+                "pop": pop if pop else 0,
+            })
+        # Drop the current hour from "next hours" so the row starts with the next hour.
+        if len(out["hourly"]) > 1:
+            out["hourly"] = out["hourly"][1:6]
+
+        # Today's high / low from the 12-hour forecast periods for today's Central date.
+        high = low = None
+        for p in get_json(forecast_url)["properties"]["periods"][:4]:
+            d = dt.datetime.fromisoformat(p["startTime"]).astimezone(CENTRAL).date()
+            if d != today:
+                continue
+            t = p["temperature"] if p.get("temperatureUnit") == "F" else c_to_f(p["temperature"])
+            if p.get("isDaytime"):
+                high = t
+            else:
+                low = t
+        if high is None or low is None:
+            # Late evening the "Today" period is gone; use the raw gridpoint max/min series.
+            grid = get_json(pt["forecastGridData"])["properties"]
+            for key, setter in (("maxTemperature", "high"), ("minTemperature", "low")):
+                for v in grid[key]["values"]:
+                    start = dt.datetime.fromisoformat(v["validTime"].split("/")[0]).astimezone(CENTRAL)
+                    if start.date() == today or (setter == "low" and (start + dt.timedelta(hours=12)).date() == today):
+                        val = v["value"]
+                        if grid[key].get("uom", "").endswith("degC"):
+                            val = c_to_f(val)
+                        if setter == "high" and high is None:
+                            high = val
+                        if setter == "low" and low is None:
+                            low = val
+                        break
+
+        out.update({"ok": True, "temp_f": temp_f, "conditions": cond, "observed_at": obs_time,
+                    "high_f": high, "low_f": low})
+    except Exception as e:
+        out["error"] = str(e)[:300]
+    return out
+
+
+# ---------------- sites ----------------
+def check_site(site):
+    res = {"name": site["name"], "url": site["url"], "up": False, "status": None, "ms": None}
+    t0 = time.monotonic()
+    try:
+        req = urllib.request.Request(site["url"], headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            r.read(2048)
+            res["status"] = r.status
+            res["final_url"] = r.geturl()
+    except urllib.error.HTTPError as e:
+        res["status"] = e.code
+    except Exception as e:
+        res["error"] = type(e).__name__ + ": " + str(e)[:150]
+    res["ms"] = int(round((time.monotonic() - t0) * 1000))
+    res["up"] = res["status"] is not None and 200 <= res["status"] < 400
+    res["checked_at"] = iso(utc_now())
+    return res
+
+
+# ---------------- calendar ----------------
+def unfold(text):
+    return re.sub(r"\r?\n[ \t]", "", text)
+
+
+def parse_prop(line):
+    """'DTSTART;TZID=America/Chicago:20261211T090000' -> ('DTSTART', {'TZID': ...}, value)"""
+    in_quote = False
+    for i, ch in enumerate(line):
+        if ch == '"':
+            in_quote = not in_quote
+        elif ch == ":" and not in_quote:
+            head, value = line[:i], line[i + 1:]
+            break
+    else:
+        return None, {}, ""
+    parts = head.split(";")
+    params = {}
+    for p in parts[1:]:
+        if "=" in p:
+            k, v = p.split("=", 1)
+            params[k.upper()] = v.strip('"')
+    return parts[0].upper(), params, value
+
+
+def unescape(v):
+    return (v.replace("\\n", " ").replace("\\N", " ").replace("\\,", ",")
+             .replace("\\;", ";").replace("\\\\", "\\")).strip()
+
+
+def parse_dt(value, params):
+    """Return (aware datetime in UTC, all_day)."""
+    if params.get("VALUE") == "DATE" or re.fullmatch(r"\d{8}", value):
+        d = dt.datetime.strptime(value[:8], "%Y%m%d")
+        return d.replace(tzinfo=CENTRAL).astimezone(dt.timezone.utc), True
+    if value.endswith("Z"):
+        d = dt.datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
+        return d, False
+    d = dt.datetime.strptime(value[:15], "%Y%m%dT%H%M%S")
+    tzid = params.get("TZID")
+    tz = CENTRAL
+    if tzid:
+        try:
+            tz = ZoneInfo(tzid)
+        except Exception:
+            tz = CENTRAL  # e.g. Windows tz names; assume Central
+    return d.replace(tzinfo=tz).astimezone(dt.timezone.utc), False
+
+
+def parse_ics(text, window_start, window_end):
+    events = []
+    cur = None
+    in_event = False
+    for raw in unfold(text).splitlines():
+        line = raw.rstrip("\r")
+        if line == "BEGIN:VEVENT":
+            in_event, cur = True, {"exdates": set()}
+            continue
+        if line == "END:VEVENT":
+            if cur and "start" in cur and cur.get("status") != "CANCELLED":
+                events.append(cur)
+            in_event, cur = False, None
+            continue
+        if not in_event:
+            continue
+        name, params, value = parse_prop(line)
+        if name == "DTSTART":
+            cur["start"], cur["all_day"] = parse_dt(value, params)
+        elif name == "DTEND":
+            cur["end"], _ = parse_dt(value, params)
+        elif name == "SUMMARY":
+            cur["title"] = unescape(value)
+        elif name == "RRULE":
+            cur["rrule"] = dict(x.split("=", 1) for x in value.replace("\\,", ",").split(";") if "=" in x)
+        elif name == "EXDATE":
+            for v in value.split(","):
+                try:
+                    cur["exdates"].add(parse_dt(v, params)[0])
+                except Exception:
+                    pass
+        elif name == "STATUS":
+            cur["status"] = value.upper()
+        elif name == "RECURRENCE-ID":
+            cur["recurrence_id"] = True
+    return expand(events, window_start, window_end)
+
+
+WD = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+
+
+def expand(events, ws, we):
+    """Expand simple DAILY/WEEKLY recurrences inside the window. Other rules: first occurrence only."""
+    out = []
+    for ev in events:
+        start = ev["start"]
+        if ev.get("end"):
+            dur = ev["end"] - start
+        else:
+            dur = dt.timedelta(days=1) if ev.get("all_day") else dt.timedelta(0)
+        rule = ev.get("rrule")
+        starts = [start]
+        if rule:
+            freq = rule.get("FREQ", "").upper()
+            interval = int(rule.get("INTERVAL", "1") or 1)
+            count = int(rule["COUNT"]) if rule.get("COUNT") else None
+            until = None
+            if rule.get("UNTIL"):
+                try:
+                    until = parse_dt(rule["UNTIL"], {})[0]
+                except Exception:
+                    until = None
+            local_start = start.astimezone(CENTRAL)
+            if freq in ("DAILY", "WEEKLY"):
+                byday = [WD[x[-2:]] for x in rule.get("BYDAY", "").split(",") if x[-2:] in WD]
+                starts = []
+                n = 0
+                day = local_start
+                limit = 0
+                while day.astimezone(dt.timezone.utc) <= we and limit < 5000:
+                    limit += 1
+                    occ = day.astimezone(dt.timezone.utc)
+                    include = True
+                    if freq == "WEEKLY" and byday:
+                        include = day.weekday() in byday
+                    elif freq == "WEEKLY":
+                        include = day.weekday() == local_start.weekday()
+                    if freq == "DAILY" and byday:
+                        include = day.weekday() in byday
+                    if freq == "DAILY":
+                        step_ok = (day.date() - local_start.date()).days % interval == 0
+                    else:
+                        wk = (day.date() - local_start.date()).days // 7
+                        step_ok = wk % interval == 0
+                    if include and step_ok and occ >= start:
+                        n += 1
+                        if count and n > count:
+                            break
+                        if until and occ > until:
+                            break
+                        starts.append(occ)
+                    day = (day + dt.timedelta(days=1)).replace(hour=local_start.hour, minute=local_start.minute)
+            # other FREQ values: keep the first occurrence only
+        for s in starts:
+            if s in ev["exdates"]:
+                continue
+            e = s + dur
+            ongoing = dur > dt.timedelta(0) and s < ws <= e
+            if (ws <= s <= we) or ongoing or (ev.get("all_day") and s.astimezone(CENTRAL).date() == ws.astimezone(CENTRAL).date()):
+                item = {"start": iso(s), "title": ev.get("title") or "(no title)", "all_day": bool(ev.get("all_day"))}
+                if s < ws:
+                    item["started_before"] = True
+                out.append(item)
+    out.sort(key=lambda x: x["start"])
+    # de-duplicate
+    seen, uniq = set(), []
+    for o in out:
+        k = (o["start"], o["title"])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(o)
+    return uniq
+
+
+def today_bounds():
+    """[start, end) of today in America/Chicago, as aware datetimes."""
+    start = utc_now().astimezone(CENTRAL).replace(hour=0, minute=0, second=0, microsecond=0)
+    # Next midnight by calendar date, so DST change days (23 or 25 hours) are still right.
+    end = dt.datetime.combine(start.date() + dt.timedelta(days=1), dt.time(0), tzinfo=CENTRAL)
+    return start, end
+
+
+def only_today(items):
+    """Keep events that start today, plus events that began earlier and are still running today."""
+    start, end = today_bounds()
+    keep = []
+    for it in items:
+        s = dt.datetime.fromisoformat(it["start"]).astimezone(CENTRAL)
+        if start <= s < end or it.get("started_before"):
+            keep.append(it)
+    return keep
+
+
+def sample_calendar():
+    with open(SAMPLE_CAL, encoding="utf-8") as f:
+        data = json.load(f)
+    today = today_bounds()[0]
+    items = []
+    for ev in data["events"]:
+        day = today + dt.timedelta(days=int(ev.get("day_offset", 0)))
+        if ev.get("all_day"):
+            start, all_day = day, True
+        else:
+            hh, mm = [int(x) for x in ev["time"].split(":")]
+            start, all_day = day.replace(hour=hh, minute=mm), False
+        items.append({"start": iso(start), "title": ev["title"], "all_day": all_day})
+    items.sort(key=lambda x: x["start"])
+    return only_today(items), "sample"
+
+
+def calendar(force_sample=False):
+    if force_sample:
+        items, src = sample_calendar()
+        return items, src, None
+    url = os.environ.get("CAL_ICS_URL", "").strip()
+    if not url:
+        return [], "none", None
+    try:
+        _, body = http_get(url, timeout=30)
+        start, end = today_bounds()
+        # Window = today (Central). expand() also keeps events that began earlier and still run into today.
+        items = parse_ics(body.decode("utf-8", "replace"), start.astimezone(dt.timezone.utc),
+                          (end - dt.timedelta(seconds=1)).astimezone(dt.timezone.utc))
+        return only_today(items), "ics", None
+    except Exception as e:
+        # Never echo the URL (it can contain a private token).
+        return [], "ics-error", type(e).__name__
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=os.path.join(ROOT, "data.json"))
+    ap.add_argument("--sample-calendar", action="store_true", help="use sample/calendar-sample.json (local layout checks only)")
+    args = ap.parse_args()
+
+    cal, cal_src, cal_err = calendar(args.sample_calendar)
+    data = {
+        "generated_at": iso(utc_now()),
+        "weather": weather(),
+        "calendar": cal,
+        "calendar_source": cal_src,
+        "sites": [check_site(s) for s in SITES],
+    }
+    if cal_err:
+        data["calendar_error"] = cal_err
+    tmp = args.out + ".tmp"
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, args.out)
+    print("wrote", args.out)
+    print("weather ok:", data["weather"].get("ok"), data["weather"].get("temp_f"), data["weather"].get("conditions"))
+    for s in data["sites"]:
+        print("site:", s["name"], "UP" if s["up"] else "DOWN", s["status"], s["ms"], "ms")
+    print("calendar:", cal_src, len(cal), "events")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,47 @@
+name: Refresh dashboard
+
+# Rebuilds data.json (weather, site checks, calendar) every 15 minutes and publishes
+# the static page + fresh data.json to GitHub Pages. data.json is NOT committed,
+# so the repo history stays small.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"   # every 15 min, off the busy :00 mark
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build data.json
+        env:
+          CAL_ICS_URL: ${{ secrets.CAL_ICS_URL }}
+        run: python3 scripts/build-data --out _site/data.json
+      - name: Copy static files
+        run: cp index.html app.js style.css _site/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
